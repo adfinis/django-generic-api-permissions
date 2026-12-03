@@ -396,3 +396,67 @@ def test_visibility_no_handlers(db, admin_client, django_assert_num_queries):
         response = admin_client.get(reverse("model2-detail", args=[model2.pk]))
 
     assert response.status_code == HTTP_200_OK
+
+
+@pytest.mark.parametrize(
+    "url_name", ["read-only-pk", "read-only-resource", "read-only-included"]
+)
+@pytest.mark.parametrize("text,visible", [("pear", True), ("apple", False)])
+def test_visibility_read_only_foreign_key(db, admin_client, url_name, text, visible):
+    class TestVisibility:
+        @filter_queryset_for(Model2)
+        def filter_queryset_for_model2(self, queryset, request):
+            return queryset.exclude(text="apple")
+
+    VisibilitiesConfig.register_handler_class(TestVisibility)
+
+    # Different pks for both models, so a lookup on the wrong model fails
+    Model2.objects.create(text="melon")
+    model2 = Model2.objects.create(text=text)
+    model1 = Model1.objects.create(text="pear", model2=model2)
+    assert model1.pk != model2.pk
+
+    response = admin_client.get(reverse(f"{url_name}-detail", args=[model1.pk]))
+
+    assert response.status_code == HTTP_200_OK
+    result = response.json()
+    if not visible:
+        assert result["model2"] is None
+    elif url_name == "read-only-pk":
+        assert result["model2"] == model2.pk
+    else:
+        assert result["model2"] == {"type": "Model2", "id": str(model2.pk)}
+
+
+@pytest.mark.parametrize(
+    "url_name", ["read-only-pk", "read-only-resource", "read-only-included"]
+)
+def test_visibility_read_only_foreign_key_null(db, admin_client, url_name):
+    model1 = Model1.objects.create(text="pear")
+
+    response = admin_client.get(reverse(f"{url_name}-detail", args=[model1.pk]))
+
+    assert response.status_code == HTTP_200_OK
+    assert response.json()["model2"] is None
+
+
+def test_visibility_foreign_key_queryset_not_evaluated(
+    db, admin_client, django_assert_num_queries
+):
+    class TestVisibility:
+        @filter_queryset_for(Model2)
+        def filter_queryset_for_model2(self, queryset, request):
+            return queryset.exclude(text="apple")
+
+    VisibilitiesConfig.register_handler_class(TestVisibility)
+
+    Model2.objects.create(text="melon")
+    model1 = Model1.objects.create(text="pear", model2=Model2.objects.create())
+
+    # `Model1` and the visibility check of `model2`, without loading all
+    # `Model2` rows of the `queryset` argument
+    with django_assert_num_queries(2):
+        response = admin_client.get(reverse("queryset-detail", args=[model1.pk]))
+
+    assert response.status_code == HTTP_200_OK
+    assert response.json()["model2"] == model1.model2_id

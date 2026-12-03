@@ -2,7 +2,12 @@ from functools import reduce
 from warnings import warn
 
 from django.conf import settings
-from rest_framework.relations import MANY_RELATION_KWARGS, ManyRelatedField
+from rest_framework import fields
+from rest_framework.relations import (
+    MANY_RELATION_KWARGS,
+    ManyRelatedField,
+    PKOnlyObject,
+)
 from rest_framework.serializers import PrimaryKeyRelatedField
 
 from .config import DGAPConfigManager, VisibilitiesConfig
@@ -147,11 +152,14 @@ class VisibilityRelatedFieldMixin:
         if _should_bypass_field(instance, self.field_name):
             return model_instance
 
-        if model_instance.pk is None:
+        if model_instance is None or model_instance.pk is None:
             return None
 
-        # read only fields don't have queryset, infer it from the model
-        queryset = self.queryset or type(instance).objects
+        queryset = (
+            self.queryset
+            if self.queryset is not None
+            else self._related_model(instance, model_instance)._default_manager
+        )
         queryset = queryset.filter(pk=model_instance.pk)
 
         for handler in VisibilitiesConfig.get_handlers(queryset.model):
@@ -161,6 +169,24 @@ class VisibilityRelatedFieldMixin:
             return None
 
         return model_instance
+
+    def _related_model(self, instance, model_instance):
+        """Return the model of the related object, for read only fields.
+
+        With the pk only optimization, `model_instance` is a `PKOnlyObject`,
+        so the model is taken from the relation on `instance` instead.
+        """
+        if not isinstance(model_instance, PKOnlyObject):
+            return type(model_instance)
+
+        # Find the model of the last part of `source`, e.g. of `role` in
+        # `source="user.group.role"`. First walk to the object holding it
+        # (`user.group`, `source_attrs[:-1]`).
+        source = fields.get_attribute(instance, self.source_attrs[:-1])
+
+        # Then look up the field definition of `role` (`source_attrs[-1]`) on
+        # the model of `group` and take the model it points to.
+        return source._meta.get_field(self.source_attrs[-1]).related_model
 
     def bind(self, field_name, parent):
         if isinstance(parent, VisibilityManyRelatedField):
