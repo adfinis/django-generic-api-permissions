@@ -34,6 +34,11 @@ class Model1(BaseModel):
         blank=True,
     )
 
+    @property
+    def model2_source(self):
+        # A computed relation, which queries on every access
+        return Model2.objects.filter(pk=self.model2_id).first()
+
 
 class Model2(BaseModel):
     text = models.CharField(
