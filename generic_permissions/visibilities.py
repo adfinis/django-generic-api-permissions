@@ -1,8 +1,13 @@
-from functools import reduce
+from functools import cached_property, reduce
 from warnings import warn
 
 from django.conf import settings
-from rest_framework.relations import MANY_RELATION_KWARGS, ManyRelatedField
+from django.core.exceptions import FieldDoesNotExist
+from rest_framework.relations import (
+    MANY_RELATION_KWARGS,
+    ManyRelatedField,
+    PKOnlyObject,
+)
 from rest_framework.serializers import PrimaryKeyRelatedField
 
 from .config import DGAPConfigManager, VisibilitiesConfig
@@ -140,6 +145,18 @@ class VisibilityRelatedFieldMixin:
 
         return VisibilityManyRelatedField(**list_kwargs)
 
+    def use_pk_only_optimization(self):
+        """Disable the pk only optimization if `source` isn't a relation field.
+
+        For a property or a `GenericForeignKey`, DRF evaluates the source
+        anyway, but the `PKOnlyObject` loses the model of the result, which the
+        visibility check needs. Loading the full object costs nothing extra.
+        """
+        return (
+            super().use_pk_only_optimization()
+            and self._source_related_model is not None
+        )
+
     def get_attribute(self, instance):
         # ForeignKey
         model_instance = super().get_attribute(instance)
@@ -147,11 +164,14 @@ class VisibilityRelatedFieldMixin:
         if _should_bypass_field(instance, self.field_name):
             return model_instance
 
-        if model_instance.pk is None:
+        if model_instance is None or model_instance.pk is None:
             return None
 
-        # read only fields don't have queryset, infer it from the model
-        queryset = self.queryset or type(instance).objects
+        queryset = (
+            self.queryset
+            if self.queryset is not None
+            else self._related_model(model_instance)._default_manager
+        )
         queryset = queryset.filter(pk=model_instance.pk)
 
         for handler in VisibilitiesConfig.get_handlers(queryset.model):
@@ -161,6 +181,36 @@ class VisibilityRelatedFieldMixin:
             return None
 
         return model_instance
+
+    def _related_model(self, model_instance):
+        """Return the model of the related object, for read only fields.
+
+        With the pk only optimization, `model_instance` is a `PKOnlyObject`,
+        so the model is taken from the relation fields of `source` instead.
+        """
+        if isinstance(model_instance, PKOnlyObject):
+            return self._source_related_model
+        return type(model_instance)
+
+    @cached_property
+    def _source_related_model(self):
+        """Model `source` points to, or `None` if it isn't made of relation fields.
+
+        Walk `source_attrs` through the relation fields, starting from the model
+        of the serializer (`self.parent.Meta.model`).
+        """
+        model = getattr(getattr(self.parent, "Meta", None), "model", None)
+
+        for attr in self.source_attrs:
+            if model is None:
+                return None
+
+            try:
+                model = model._meta.get_field(attr).related_model
+            except FieldDoesNotExist:
+                return None
+
+        return model
 
     def bind(self, field_name, parent):
         if isinstance(parent, VisibilityManyRelatedField):

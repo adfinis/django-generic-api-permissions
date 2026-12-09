@@ -9,6 +9,7 @@ from generic_permissions.config import VisibilitiesConfig
 from generic_permissions.visibilities import (
     Union,
     VisibilityPrimaryKeyRelatedField,
+    VisibilitySerializerMixin,
     filter_queryset_for,
 )
 
@@ -396,3 +397,168 @@ def test_visibility_no_handlers(db, admin_client, django_assert_num_queries):
         response = admin_client.get(reverse("model2-detail", args=[model2.pk]))
 
     assert response.status_code == HTTP_200_OK
+
+
+@pytest.mark.parametrize(
+    "url_name",
+    [
+        "read-only-pk",
+        "read-only-source-pk",
+        "read-only-resource",
+        "read-only-source-resource",
+        "read-only-included",
+    ],
+)
+@pytest.mark.parametrize("text,visible", [("pear", True), ("apple", False)])
+def test_visibility_read_only_foreign_key(db, admin_client, url_name, text, visible):
+    """Read only FKs are filtered by the visibilities of the related model.
+
+    The visibility check must query the related model (`Model2`), not the
+    serialized one (`Model1`), with and without the pk only optimization and
+    with a property as `source`.
+    """
+
+    class TestVisibility:
+        @filter_queryset_for(Model2)
+        def filter_queryset_for_model2(self, queryset, request):
+            return queryset.exclude(text="apple")
+
+    VisibilitiesConfig.register_handler_class(TestVisibility)
+
+    # Different pks for both models, so a lookup on the wrong model fails
+    Model2.objects.create(text="melon")
+    model2 = Model2.objects.create(text=text)
+    model1 = Model1.objects.create(text="pear", model2=model2)
+    assert model1.pk != model2.pk
+
+    response = admin_client.get(reverse(f"{url_name}-detail", args=[model1.pk]))
+
+    assert response.status_code == HTTP_200_OK
+    result = response.json()
+    if not visible:
+        assert result["model2"] is None
+    elif url_name.endswith("-pk"):
+        assert result["model2"] == model2.pk
+    else:
+        assert result["model2"] == {"type": "Model2", "id": str(model2.pk)}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "url_name", ["read-only-source-pk", "read-only-source-resource"]
+)
+def test_visibility_read_only_source_evaluated_once(
+    admin_client, django_assert_num_queries, url_name
+):
+    """A property `source` is evaluated only once per object.
+
+    The pk only optimization is disabled for it, so its result is used to find
+    the related model instead of evaluating the property a second time.
+    """
+    model1 = Model1.objects.create(text="pear", model2=Model2.objects.create())
+
+    # `Model1`, the `model2_source` property and the visibility check of
+    # `model2`
+    with django_assert_num_queries(3) as context:
+        response = admin_client.get(reverse(f"{url_name}-detail", args=[model1.pk]))
+
+    assert response.status_code == HTTP_200_OK
+
+    # The property and the visibility check, not a second property query
+    model2_queries = [
+        query["sql"]
+        for query in context.captured_queries
+        if '"tests_model2"' in query["sql"]
+    ]
+    assert len(model2_queries) == 2
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        ("model2", Model2),
+        ("many", Model2),
+        ("model2.model1s", Model1),
+        # A property
+        ("model2_source", None),
+        # Not a relation field, at the end and in the middle of the path
+        ("model2.text", None),
+        ("text.model2", None),
+    ],
+)
+def test_visibility_source_related_model(source, expected):
+    """`source` is resolved to the related model only through relation fields.
+
+    Anything else returns `None`, which disables the pk only optimization.
+    """
+
+    class Serializer(VisibilitySerializerMixin, serializers.ModelSerializer):
+        related = VisibilityPrimaryKeyRelatedField(source=source, read_only=True)
+
+        class Meta:
+            model = Model1
+            fields = ["related"]
+
+    assert Serializer().fields["related"]._source_related_model is expected
+
+
+def test_visibility_source_related_model_without_model():
+    """Without `Meta.model` on the serializer, the related model is unknown."""
+
+    class Serializer(VisibilitySerializerMixin, serializers.Serializer):
+        model2 = VisibilityPrimaryKeyRelatedField(read_only=True)
+
+    assert Serializer().fields["model2"]._source_related_model is None
+
+
+@pytest.mark.parametrize(
+    "url_name",
+    [
+        "read-only-pk",
+        "read-only-source-pk",
+        "read-only-resource",
+        "read-only-source-resource",
+        "read-only-included",
+    ],
+)
+def test_visibility_read_only_foreign_key_null(db, admin_client, url_name):
+    """A null FK is serialized as `None` instead of failing."""
+    model1 = Model1.objects.create(text="pear")
+
+    response = admin_client.get(reverse(f"{url_name}-detail", args=[model1.pk]))
+
+    assert response.status_code == HTTP_200_OK
+    assert response.json()["model2"] is None
+
+
+def test_visibility_foreign_key_queryset_not_evaluated(
+    db, admin_client, django_assert_num_queries
+):
+    """A `queryset` passed to the field is only filtered, never loaded in full."""
+
+    class TestVisibility:
+        @filter_queryset_for(Model2)
+        def filter_queryset_for_model2(self, queryset, request):
+            return queryset.exclude(text="apple")
+
+    VisibilitiesConfig.register_handler_class(TestVisibility)
+
+    Model2.objects.create(text="melon")
+    model1 = Model1.objects.create(text="pear", model2=Model2.objects.create())
+
+    # `Model1` and the visibility check of `model2`
+    with django_assert_num_queries(2) as context:
+        response = admin_client.get(reverse("queryset-detail", args=[model1.pk]))
+
+    assert response.status_code == HTTP_200_OK
+    assert response.json()["model2"] == model1.model2_id
+
+    # Only the visibility check of `model2`, filtered by its pk, not all
+    # `Model2` rows of the `queryset` argument
+    model2_queries = [
+        query["sql"]
+        for query in context.captured_queries
+        if '"tests_model2"' in query["sql"]
+    ]
+    assert len(model2_queries) == 1
+    assert f'"tests_model2"."id" = {model1.model2_id}' in model2_queries[0]
